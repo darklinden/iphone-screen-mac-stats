@@ -101,7 +101,7 @@ IP / 端口输入 + 测试连接。
 
 **起停接口是 `start.sh` / `stop.sh`**，它们是 `make service-install` / `make service-stop` 的薄包装，逻辑一份都没重复。之所以是脚本而不是只留 make 目标：写 `~/Library` 和 `launchctl bootstrap` 这两步在 agent 沙箱里会被挡住，必须由人执行。`service-stop` 用 `launchctl bootout` 而不是 `kill`——`KeepAlive = true` 会把被 kill 的进程立刻拉起来。
 
-**续签**——`resign.sh` + `com.darklinden.screenstats.resign`。逻辑：算本地 profile 的剩余寿命，超过阈值（默认 3 天）就空转退出；否则把旧 profile 移进废纸篓 → `make ios-device-build`（Xcode 会去要一张新的）→ `ios-deploy` 装上 → `pymobiledevice3 developer dvt launch` 拉起。空转路径与续签路径都实测过。完整一轮（约 24 秒）：
+**续签**——`resign.sh` + `com.darklinden.screenstats.resign`。逻辑：算本地 profile 的剩余寿命，超过阈值（默认 3 天）时**还要看设备上 App 是否在跑**——在跑才空转退出；没跑则跳过重签，直接用上次的产物「只重装 + 拉起」（`2026-11-16` 补：装失败后 profile 已续期，旧逻辑会连续几天全部跳过，屏幕一直黑）。否则把旧 profile 移进废纸篓 → `make ios-device-build`（Xcode 会去要一张新的）→ `ios-deploy` 装上（失败重试 3 次，间隔 5 秒，`2026-11-16` 实测该工具会因枚举竞态偶发 `0xe8000084`，重试即成功）→ `pymobiledevice3 developer dvt launch` 拉起。空转、只重装、完整续签三条路径都实测过。完整一轮（约 24 秒）：
 
 ```
 19:30:08  收到 --force，无条件重新签名

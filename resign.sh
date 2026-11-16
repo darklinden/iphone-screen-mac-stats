@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 #
-# 客户端续签：检查 provisioning profile 的剩余寿命，快到期就重新签名 + 重装 + 拉起 App。
+# 客户端续签：检查 provisioning profile 的剩余寿命，快到期就重新签名 + 重装 + 拉起 App；
+# 没到期但屏幕上 App 没在跑时，只重装 + 拉起，不动签名。
 #
 # 为什么需要它：免费开发者账号的 provisioning profile 只有 7 天寿命，过期后手机上
 # 的 App 直接起不来，副屏变黑。手动做法是每周开 Xcode 按一次 ⌘R，这个脚本把它自动化。
 #
 # 由 launchd 任务 com.darklinden.screenstats.resign 定期调用（见 launchd/），也可以手动跑：
 #
-#   ./resign.sh            没到期就空转
+#   ./resign.sh            没到期且 App 在跑才空转；没过期但 App 没跑 → 只重装 + 拉起
 #   ./resign.sh --force    无条件重新签名 + 重装（验收用）
 #
 set -euo pipefail
@@ -33,6 +34,15 @@ PROFILE_DIR="$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"
 # 剩余寿命低于这个天数就重新签。默认 3 天——比 7 天留出余量，万一某次没成
 # （手机没插、Mac 睡着、keychain 锁着），后面每天还有机会补。
 THRESHOLD_DAYS="${RESIGN_THRESHOLD_DAYS:-3}"
+
+# 安装重试：ios-deploy 偶发 0xe8000084 / UNKN（构建刚结束时的设备枚举竞态，2026-11-16 实测
+# 同一命令重试即成功）。给它几次机会，别让一次瞬时故障判死整轮续签。
+INSTALL_ATTEMPTS="${RESIGN_INSTALL_ATTEMPTS:-3}"
+INSTALL_RETRY_DELAY="${RESIGN_INSTALL_RETRY_DELAY:-5}"
+# 环境变量写错（空/非数字/0）时退回默认值，否则 while 条件与 sleep 会把脚本弄挂。
+case "$INSTALL_ATTEMPTS" in ''|*[!0-9]*) INSTALL_ATTEMPTS=3 ;; esac
+case "$INSTALL_RETRY_DELAY" in ''|*[!0-9]*) INSTALL_RETRY_DELAY=5 ;; esac
+[ "$INSTALL_ATTEMPTS" -ge 1 ] || INSTALL_ATTEMPTS=3
 
 FORCE="${1:-}"
 [ "$FORCE" = "--force" ] || FORCE=""
@@ -61,10 +71,31 @@ for path in sorted(glob.glob(os.path.join(profile_dir, "*.mobileprovision"))):
 PY
 }
 
+# 单个 profile 还剩几天（<0 表示已过期或读不出来）。$1 = profile 路径。
+profile_left_days() {
+    python3 - "$1" <<'PY'
+import plistlib, subprocess, sys, time
+raw = subprocess.run(["security", "cms", "-D", "-i", sys.argv[1]],
+                     capture_output=True, check=True).stdout
+exp = plistlib.loads(raw).get("ExpirationDate")
+print((int(exp.timestamp()) - int(time.time())) // 86400 if exp else -1)
+PY
+}
+
+# 设备上 App 的 pid。拿不到（手机没插、ios-deploy 瞬时 UNKN）就返回空串，调用方按「没在跑」处理。
+running_pid() {
+    # `|| true`：pipefail 下 ios-deploy 查不到设备会返回非零，别让它在 set -e 里把整轮脚本带走。
+    ios-deploy --id "$DEVICE_UDID" --bundle_id "$BUNDLE_ID" --get_pid 2>/dev/null \
+        | tr -d '\n' | sed 's/.*pid: *//' || true
+}
+
 # --- 1. 判断要不要动手 -------------------------------------------------------
+
+NEED_RESIGN=0
 
 if [ -n "$FORCE" ]; then
     log "收到 --force，无条件重新签名"
+    NEED_RESIGN=1
 else
     first_line="$(matching_profiles | head -1)"
     if [ -z "$first_line" ]; then
@@ -76,11 +107,46 @@ else
     fi
     log "profile 剩余寿命 ${left_days} 天（阈值 ${THRESHOLD_DAYS} 天）"
     if [ "$left_days" -gt "$THRESHOLD_DAYS" ]; then
-        log "还没到期，跳过"
-        exit 0
+        # profile 还新，不代表屏幕上还有东西：装失败/被系统回收后，光靠「天数够」会一直跳过。
+        pid="$(running_pid)"
+        case "$pid" in
+            ''|'-1'|*[!0-9]*)
+                log "还没到期，但 App 没在跑（pid='$pid'）——只重装 + 拉起，不重签"
+                NEED_RESIGN=0
+                ;;
+            *)
+                log "还没到期，App 已在跑（pid=$pid），跳过"
+                exit 0
+                ;;
+        esac
+    else
+        log "接近或已经到期，开始续签"
+        NEED_RESIGN=1
     fi
-    log "接近或已经到期，开始续签"
 fi
+
+# 只重装的分支要求：产物存在，且产物里内嵌的 profile 还有效。否则装上去就是过期签名，
+# 拉起必失败；而「天数够」又会让后续每天重复装同一份过期产物，屏幕黑到 profile 剩 3 天。
+if [ "$NEED_RESIGN" -eq 0 ]; then
+    if [ ! -d "$APP" ]; then
+        log "本地没有已构建的 App（$APP），退回完整续签"
+        NEED_RESIGN=1
+    else
+        app_days="$(profile_left_days "$APP/embedded.mobileprovision" 2>/dev/null || echo -1)"
+        # 只接受「可选负号 + 数字」；其它一律当作读不出来（-1），避免 [ ... ] 比较报错后 fail-open。
+        if [[ ! "$app_days" =~ ^-?[0-9]+$ ]]; then app_days=-1; fi
+        if [ "$app_days" -lt 0 ]; then
+            log "构建产物内嵌的 profile 读不出来，退回完整续签"
+            NEED_RESIGN=1
+        elif [ "$app_days" -eq 0 ]; then
+            log "构建产物内嵌的 profile 不足 1 天就过期，退回完整续签"
+            NEED_RESIGN=1
+        fi
+    fi
+fi
+
+# 只重装的分支跳过 2、3 两步：不碰 profile、不重编，直接装上次构建好的 App。
+if [ "$NEED_RESIGN" -eq 1 ]; then
 
 # --- 2. 逼 Xcode 发一张新 profile --------------------------------------------
 
@@ -114,26 +180,44 @@ fi
 trash "$build_log" 2>/dev/null || true
 log "重新构建并签名：成功"
 
+fi  # NEED_RESIGN：只重装时 2、3 步都跳过
+
 # --- 4. 装到真机并拉起 -------------------------------------------------------
 
 # 装用 ios-deploy。它的退出码不可信（装成功时 --justlaunch 返回 1），判据看输出里的
 # `[100%] Installed package <路径>`。顺带一提，它这一下也会把 DeveloperDiskImage 挂上，
 # 下面 DVT 启动正需要那个。
-log "装到真机 $DEVICE_UDID"
-deploy_log="$(mktemp "${TMPDIR:-/tmp}/screenstats-resign-deploy.XXXXXX")"
-ios-deploy --id "$DEVICE_UDID" --bundle "$APP" --no-wifi --justlaunch > "$deploy_log" 2>&1 || true
-
 installed=0
-if grep -q "Installed package" "$deploy_log"; then installed=1; fi
+attempt=1
+tried=0
+while [ "$attempt" -le "$INSTALL_ATTEMPTS" ]; do
+    tried=$((tried + 1))
+    log "装到真机 $DEVICE_UDID（第 ${attempt}/${INSTALL_ATTEMPTS} 次）"
+    deploy_log="$(mktemp "${TMPDIR:-/tmp}/screenstats-resign-deploy.XXXXXX")"
+    ios-deploy --id "$DEVICE_UDID" --bundle "$APP" --no-wifi --justlaunch > "$deploy_log" 2>&1 || true
+
+    if grep -q "Installed package" "$deploy_log"; then
+        installed=1
+        grep -E "Installed package" "$deploy_log" | while IFS= read -r line; do log "  $line"; done
+        trash "$deploy_log" 2>/dev/null || true
+        break
+    fi
+
+    # 失败时只留末尾 8 行：完整输出几百行，灌进 launchd 日志会淹掉上下文。
+    log "  第 ${attempt} 次没装上，输出末尾 8 行："
+    tail -n 8 "$deploy_log" | while IFS= read -r line; do log "  $line"; done
+    trash "$deploy_log" 2>/dev/null || true
+    if [ "$attempt" -lt "$INSTALL_ATTEMPTS" ]; then
+        log "  ${INSTALL_RETRY_DELAY} 秒后重试"
+        sleep "$INSTALL_RETRY_DELAY"
+    fi
+    attempt=$((attempt + 1))
+done
 
 if [ "$installed" -ne 1 ]; then
-    log "失败：没装上（installed=$installed）。输出末尾 15 行："
-    tail -n 15 "$deploy_log" | while IFS= read -r line; do log "  $line"; done
-    trash "$deploy_log" 2>/dev/null || true
+    log "失败：装了 ${tried} 次都没成功"
     exit 1
 fi
-grep -E "Installed package" "$deploy_log" | while IFS= read -r line; do log "  $line"; done
-trash "$deploy_log" 2>/dev/null || true
 
 # 拉起**不能**用 ios-deploy：它是拿调试器启动 App 的，命令一退 App 就被系统回收
 # （--justlaunch / -I / -N 三种模式都实测过，全部死在 detach 那一刻）。
@@ -147,7 +231,7 @@ fi
 
 # 成功判据看 pid，不看任何命令的退出码。
 sleep 3
-pid="$(ios-deploy --id "$DEVICE_UDID" --bundle_id "$BUNDLE_ID" --get_pid 2>/dev/null | tr -d '\n' | sed 's/.*pid: *//')"
+pid="$(ios-deploy --id "$DEVICE_UDID" --bundle_id "$BUNDLE_ID" --get_pid 2>/dev/null | tr -d '\n' | sed 's/.*pid: *//' || true)"
 case "$pid" in
     ''|'-1'|*[!0-9]*)
         log "失败：拉起后 App 不在跑（pid='$pid'）"
@@ -156,4 +240,8 @@ case "$pid" in
 esac
 log "  已在跑，pid=$pid"
 
-log "完成：已重新签名、重装并拉起 App"
+if [ "$NEED_RESIGN" -eq 1 ]; then
+    log "完成：已重新签名、重装并拉起 App"
+else
+    log "完成：profile 仍有效，已重装并拉起 App"
+fi
