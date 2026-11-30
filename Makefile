@@ -21,6 +21,30 @@ SWIFT_RELEASE := CLANG_MODULE_CACHE_PATH=$(SWIFT_CACHE) SWIFT_MODULE_CACHE_PATH=
                  --cache-path $(BUILD)/swiftpm-cache --disable-sandbox
 SERVER_RELEASE_BIN := $(BUILD)/server/release/screenstats
 
+# --- 构建缓存路径校验 ---------------------------------------------------------
+# clang 会把缓存目录的绝对路径烧进 PCH，SwiftPM 的 cache / scratch 目录里也存着绝对路径。
+# 仓库一改名或搬家（例如 iphone-screen-stats → iphone-screen-mac-stats），build/ 里的旧缓存
+# 立刻变成毒药，manifest 编译先报
+#   PCH was compiled with module cache path '…/旧名/build/modulecache/…', but the path is …
+#   missing required module 'SwiftShims'
+# 再报 'server': Invalid manifest，整个 `make service-install` 就挂了。
+# 所以每次编译前核对缓存路径：路径变了就把旧的 modulecache / swiftpm-cache / server 挪走重来。
+SWIFT_CACHE_STAMP  := $(BUILD)/.swift-cache-path
+SWIFT_STALE_CACHES := $(SWIFT_CACHE) $(BUILD)/swiftpm-cache $(BUILD)/server
+
+swift-cache-check:
+	@mkdir -p "$(BUILD)"
+	@if [ -f "$(SWIFT_CACHE_STAMP)" ] && [ "$$(cat "$(SWIFT_CACHE_STAMP)")" != "$(SWIFT_CACHE)" ]; then \
+		echo "==> 构建缓存的绝对路径变了：$$(cat "$(SWIFT_CACHE_STAMP)") → $(SWIFT_CACHE)"; \
+		echo "    （仓库改过名或搬过家）先把旧的 modulecache / swiftpm-cache / server 挪走"; \
+		for d in $(SWIFT_STALE_CACHES); do \
+			[ -e "$$d" ] || continue; \
+			trash "$$d" 2>/dev/null \
+				|| { mkdir -p "$(BUILD)/stale" && mv "$$d" "$(BUILD)/stale/$$(basename "$$d").$$$$"; }; \
+		done; \
+	fi
+	@printf '%s\n' "$(SWIFT_CACHE)" > "$(SWIFT_CACHE_STAMP)"
+
 # --- 服务端自启（launchd，用户级 LaunchAgent） --------------------------------
 # 服务指向的是 Application Support 下的安装副本，不是 build/ 里的产物：
 # make clean 会清空 build/，指向那里等于服务随一次 clean 消失。
@@ -70,7 +94,7 @@ IOS_APP     := $(IOS_DD)/Build/Products/Debug-iphonesimulator/ScreenStats.app
 SIM ?= iPhone 16
 
 .DEFAULT_GOAL := help
-.PHONY: help server server-build server-release ios ios-build ios-device ios-device-build \
+.PHONY: help server server-build server-release swift-cache-check ios ios-build ios-device ios-device-build \
         service-install service-start service-stop service-status service-logs service-uninstall \
         service-resign-install service-resign-stop service-resign-status service-resign-logs \
         service-resign-uninstall resign-deps \
@@ -89,7 +113,7 @@ help:
 	@echo "make service-status  查看服务的 launchd 状态"
 	@echo "make service-logs    打印服务日志最后 $(LOGS_LINES) 行（LOGS_LINES=N 可改）"
 	@echo "make service-uninstall  卸载服务并把 plist 移进废纸篓（安装的二进制与日志保留）"
-	@echo "make service-resign-install   安装并加载客户端续签任务（每 $(RESIGN_INTERVAL) 秒检查一次）"
+	@echo "make service-resign-install   安装并加载客户端续签任务（每 $(RESIGN_INTERVAL) 秒检查一次；失败后由 resign.sh 自己每 5 分钟重试，≈1 小时）"
 	@echo "make service-resign-stop      卸载续签任务"
 	@echo "make service-resign-status    查看续签任务的 launchd 状态"
 	@echo "make service-resign-logs      打印续签任务日志最后 $(LOGS_LINES) 行"
@@ -99,14 +123,14 @@ help:
 
 # --- 服务端 -----------------------------------------------------------------
 
-server-build:
+server-build: swift-cache-check
 	$(SWIFT)
 
 server: server-build
 	$(SERVER_BIN) $(ARGS)
 
 # release 构建 + 安装到 Application Support。服务跑的是这份安装副本，与 build/ 解耦。
-server-release:
+server-release: swift-cache-check
 	$(SWIFT_RELEASE)
 	@mkdir -p "$(INSTALL_DIR)"
 	install -m 0755 "$(SERVER_RELEASE_BIN)" "$(INSTALLED_BIN)"

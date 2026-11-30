@@ -11,6 +11,16 @@
 #   ./resign.sh            没到期且 App 在跑才空转；没过期但 App 没跑 → 只重装 + 拉起
 #   ./resign.sh --force    无条件重新签名 + 重装（验收用）
 #
+# 失败重试：launchd 的定时任务固定 86400 秒（一天）一次，失败一次就要等一整天，而 profile
+# 只剩几小时的时候等不起。所以任何一步失败时脚本自己重来一整轮（重新判断、重新签名、重新装），
+# 默认间隔 5 分钟、最多 12 次（≈1 小时），用完了才放弃、等第二天的定时检查。
+# 两个数都可用环境变量改：RESIGN_RETRY_DELAY / RESIGN_RETRY_ATTEMPTS。
+#
+# 账号提醒：xcodebuild 报 "No Accounts" / "No profiles for ..." 时，说明免费账号掉线了，
+# 只能人工打开 Xcode › Settings › Accounts 重新登录。这时脚本会发一条 macOS 通知
+# （通知中心，走 osascript，不加依赖），并在日志里写一行；一轮重试里只发一次。
+# RESIGN_NOTIFY=0 可以关掉。
+#
 set -euo pipefail
 
 # launchd 给的 PATH 只有 /usr/bin:/bin:/usr/sbin:/sbin，ios-deploy 在 Homebrew 下，
@@ -23,6 +33,9 @@ export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 # 这个路径要和 Makefile 的 INSTALL_DIR 保持一致。
 export PATH="$HOME/Library/Application Support/iphone-screen-stats/venv/bin:$PATH"
 
+# 重试要靠 exec 重新拉起自己，所以先把绝对路径钉住：`bash resign.sh` 这种没有斜杠的 $0
+# 在执行目录之外是找不到的。
+SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 cd "$(dirname "$0")"
 
 BUNDLE_ID="com.darklinden.screenstats"
@@ -44,10 +57,63 @@ case "$INSTALL_ATTEMPTS" in ''|*[!0-9]*) INSTALL_ATTEMPTS=3 ;; esac
 case "$INSTALL_RETRY_DELAY" in ''|*[!0-9]*) INSTALL_RETRY_DELAY=5 ;; esac
 [ "$INSTALL_ATTEMPTS" -ge 1 ] || INSTALL_ATTEMPTS=3
 
+# 整轮失败后的重试（见文件头的说明）。RESIGN_RETRY_LEFT / RESIGN_ATTEMPT 是跨 exec 传的
+# 计数器，由上一轮写进环境变量，别指望 shell 变量能活到下一轮。
+RETRY_DELAY="${RESIGN_RETRY_DELAY:-300}"
+RETRY_ATTEMPTS="${RESIGN_RETRY_ATTEMPTS:-12}"
+RETRY_LEFT="${RESIGN_RETRY_LEFT:-$RETRY_ATTEMPTS}"
+ATTEMPT="${RESIGN_ATTEMPT:-1}"
+case "$RETRY_DELAY" in ''|*[!0-9]*) RETRY_DELAY=300 ;; esac
+case "$RETRY_ATTEMPTS" in ''|*[!0-9]*) RETRY_ATTEMPTS=12 ;; esac
+case "$RETRY_LEFT" in ''|*[!0-9]*) RETRY_LEFT=$RETRY_ATTEMPTS ;; esac
+case "$ATTEMPT" in ''|*[!0-9]*) ATTEMPT=1 ;; esac
+
+# 账号掉线时发一条 macOS 通知（通知中心），提示人工去 Xcode 重新登录。
+# 用 osascript 而不是 terminal-notifier：不引入新依赖。RESIGN_NOTIFY=0 可整体关掉。
+# RESIGN_NOTIFIED 跟着重试一起传下去，免得重试 12 轮就弹 12 条。
+RESIGN_NOTIFY="${RESIGN_NOTIFY:-1}"
+NOTIFIED="${RESIGN_NOTIFIED:-0}"
+
+# exec 重拉自己时要原样带上的参数（目前只有 --force）。空数组在 bash 3.2 + set -u 下
+# 直接展开会报 unbound variable，所以展开处一律带上 `+` 保护。
+ORIG_ARGS=("$@")
+
 FORCE="${1:-}"
 [ "$FORCE" = "--force" ] || FORCE=""
 
 log() { printf '%s  %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*"; }
+
+# xcodebuild 的失败输出里有没有「账号/签名资格掉了」这类只能人工处理的痕迹。
+# 目前的证据（2026-11-29）：`error: No Accounts: Add a new account in Accounts settings.`
+# 和 `No profiles for 'com.darklinden.screenstats' were found`。设备没插、构建脚本写错
+# 之类不进这个判断，那些不需要人登录。
+needs_relogin() {
+    grep -qE 'No Accounts|No profiles for|Unable to authenticate' "$1"
+}
+
+# 提示人工重登。osascript 失败（没有通知权限等）不让整轮挂掉——日志里照样有记录。
+notify_relogin() {
+    [ "$NOTIFIED" = 1 ] && return 0
+    NOTIFIED=1
+    log "看起来要重新登录 Xcode 账号（Settings › Accounts），发通知"
+    [ "$RESIGN_NOTIFY" = 1 ] || { log "  RESIGN_NOTIFY=0，不发通知"; return 0; }
+    osascript -e 'display notification "免费账号的签名掉了，iPhone 副屏随时会黑。打开 Xcode › Settings › Accounts 重新登录一次就好。" with title "ScreenStats 续签需要你登录一次" sound name "Basso"' \
+        >/dev/null 2>&1 || log "  通知没发出去（osascript 被拦），只能靠日志"
+}
+
+# 任何一步失败都走这里：还有重试机会就睡一会儿、重新跑完一整轮；没机会了才放弃。
+# 用 exec 而不是循环，是因为每一轮都必须从「判断要不要动手」重新开始，不能带着半截状态
+# （比如上一轮已经把旧 profile 挪走了、但构建失败了）。
+retry_or_exit() {
+    if [ "$RETRY_LEFT" -gt 0 ]; then
+        log "第 ${ATTEMPT} 轮失败，${RETRY_DELAY} 秒后重来（第 $((ATTEMPT + 1)) 轮，还剩 $((RETRY_LEFT - 1)) 次重试）"
+        sleep "$RETRY_DELAY"
+        exec env RESIGN_RETRY_LEFT=$((RETRY_LEFT - 1)) RESIGN_ATTEMPT=$((ATTEMPT + 1)) \
+            RESIGN_NOTIFIED=$NOTIFIED "$SELF" ${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"}
+    fi
+    log "第 ${ATTEMPT} 轮失败且重试用完，放弃，等下一次定时检查"
+    exit 1
+}
 
 # 列出本地所有属于本 App ID 的 profile，每行「路径<TAB>到期时间戳」。
 # 用 python 而不是 plutil：`security cms -D` 的输出是多行 plist，
@@ -115,7 +181,7 @@ else
                 NEED_RESIGN=0
                 ;;
             *)
-                log "还没到期，App 已在跑（pid=$pid），跳过"
+                log "还没到期，App 已在跑（pid=${pid}），跳过"
                 exit 0
                 ;;
         esac
@@ -129,7 +195,7 @@ fi
 # 拉起必失败；而「天数够」又会让后续每天重复装同一份过期产物，屏幕黑到 profile 剩 3 天。
 if [ "$NEED_RESIGN" -eq 0 ]; then
     if [ ! -d "$APP" ]; then
-        log "本地没有已构建的 App（$APP），退回完整续签"
+        log "本地没有已构建的 App（${APP}），退回完整续签"
         NEED_RESIGN=1
     else
         app_days="$(profile_left_days "$APP/embedded.mobileprovision" 2>/dev/null || echo -1)"
@@ -158,8 +224,8 @@ if [ -n "$old_profiles" ]; then
     while IFS= read -r p; do
         [ -n "$p" ] || continue
         if ! trash "$p"; then
-            log "失败：移不走旧 profile $p（后面可能拿到同一张，续签就不算真的完成）"
-            exit 1
+            log "失败：移不走旧 profile ${p}（后面可能拿到同一张，续签就不算真的完成）"
+            retry_or_exit
         fi
         log "旧 profile 已移入废纸篓：$(basename "$p")"
     done <<< "$old_profiles"
@@ -174,8 +240,9 @@ build_log="$(mktemp "${TMPDIR:-/tmp}/screenstats-resign-build.XXXXXX")"
 if ! make ios-device-build > "$build_log" 2>&1; then
     log "失败：重新签名没成功，输出末尾 25 行："
     tail -n 25 "$build_log" | while IFS= read -r line; do log "  $line"; done
+    if needs_relogin "$build_log"; then notify_relogin; fi
     trash "$build_log" 2>/dev/null || true
-    exit 1
+    retry_or_exit
 fi
 trash "$build_log" 2>/dev/null || true
 log "重新构建并签名：成功"
@@ -192,7 +259,7 @@ attempt=1
 tried=0
 while [ "$attempt" -le "$INSTALL_ATTEMPTS" ]; do
     tried=$((tried + 1))
-    log "装到真机 $DEVICE_UDID（第 ${attempt}/${INSTALL_ATTEMPTS} 次）"
+    log "装到真机 ${DEVICE_UDID}（第 ${attempt}/${INSTALL_ATTEMPTS} 次）"
     deploy_log="$(mktemp "${TMPDIR:-/tmp}/screenstats-resign-deploy.XXXXXX")"
     ios-deploy --id "$DEVICE_UDID" --bundle "$APP" --no-wifi --justlaunch > "$deploy_log" 2>&1 || true
 
@@ -216,7 +283,7 @@ done
 
 if [ "$installed" -ne 1 ]; then
     log "失败：装了 ${tried} 次都没成功"
-    exit 1
+    retry_or_exit
 fi
 
 # 拉起**不能**用 ios-deploy：它是拿调试器启动 App 的，命令一退 App 就被系统回收
@@ -226,7 +293,7 @@ fi
 log "用 DVT 拉起 App"
 if ! pymobiledevice3 developer dvt launch "$BUNDLE_ID" > /dev/null 2>&1; then
     log "失败：DVT 拉起没成功（DeveloperDiskImage 挂上了吗？试试 pymobiledevice3 mounter auto-mount）"
-    exit 1
+    retry_or_exit
 fi
 
 # 成功判据看 pid，不看任何命令的退出码。
@@ -235,7 +302,7 @@ pid="$(ios-deploy --id "$DEVICE_UDID" --bundle_id "$BUNDLE_ID" --get_pid 2>/dev/
 case "$pid" in
     ''|'-1'|*[!0-9]*)
         log "失败：拉起后 App 不在跑（pid='$pid'）"
-        exit 1
+        retry_or_exit
         ;;
 esac
 log "  已在跑，pid=$pid"

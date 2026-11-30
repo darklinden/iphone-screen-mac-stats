@@ -40,4 +40,4 @@
 - `make service-install`、`service-start`、`service-stop`、`service-status`、`service-logs`、`service-uninstall` —— 服务端 launchd 自启
 - `make service-resign-install` 等 —— 客户端续签任务，后缀同上一组
 
-根目录的 `start.sh` / `stop.sh` 是 `make service-install` / `make service-stop` 的**薄包装**，逻辑一份都没重复——它们存在只是因为写 `~/Library` 和 `launchctl bootstrap` 在 agent 沙箱里会被挡住，必须由人执行。`resign.sh` 由 launchd 调用，也可以手动跑：`./resign.sh` 没到期**且 App 在跑**才空转（没到期但 App 没跑 → 只重装 + 拉起，不重签），`./resign.sh --force` 强制重签重装。
+根目录的 `start.sh` / `stop.sh` 是 `make service-install` / `make service-stop` 的**薄包装**，逻辑一份都没重复——它们存在只是因为写 `~/Library` 和 `launchctl bootstrap` 在 agent 沙箱里会被挡住，必须由人执行。`resign.sh` 由 launchd 调用，也可以手动跑：`./resign.sh` 没到期**且 App 在跑**才空转（没到期但 App 没跑 → 只重装 + 拉起，不重签），`./resign.sh --force` 强制重签重装。定时检查是**一天一次**（`RESIGN_INTERVAL=86400`），失败后不做等待一天的傻事——脚本自己每 **5 分钟**重来一整轮，最多 1 小时（`RESIGN_RETRY_DELAY` / `RESIGN_RETRY_ATTEMPTS`）。
